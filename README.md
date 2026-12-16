@@ -19,6 +19,24 @@ A local proxy that performs bidirectional protocol translation between the **Ant
 - **Streaming** — SSE event synthesis from non-streaming upstream responses, identical format to DeepSeek
 - **Multi-model** — Use different models simultaneously via separate wrapper commands
 - **SSL repair** — Complements missing intermediate CA certificates via `NODE_EXTRA_CA_CERTS`
+- **Self-healing upstream calls (v2)** — learns models without tool support and retries without tools, learns each model's context window and shrinks `max_tokens`, retries 429/5xx/network errors with backoff
+- **Claude Code compaction (v2)** — an input that exceeds the window is returned as `prompt is too long: N tokens > M maximum`, the message Claude Code compacts on
+- **Keep-alive streaming (v2)** — `message_start` is sent immediately and `ping` every 10 s while the upstream is working
+
+## What's new in v2
+
+| Area | v1 | v2 |
+|---|---|---|
+| Tool-call prompt | Injected "use JSON, never XML" into every system prompt, contradicting the chat template's own XML history | Model's native format; old prompt only with `PROXY_TOOL_PROMPT=json` |
+| Tool names | `\w+` only — MCP tools like `mcp__claude-in-chrome__navigate` were not parsed | Any name; unknown names are left as text |
+| Parameter types | Every value `JSON.parse`d — a `content` of `123` became a number | Typed from the tool's `input_schema` |
+| Truncated output | Missing `</tool_call>` or unclosed `<think>` leaked into text | Parsed |
+| Thinking | Prompt hack | `chat_template_kwargs.enable_thinking` follows Claude Code's `thinking` (`PROXY_THINKING`), `reasoning_content` supported |
+| `role: "system"` inside `messages` | Dropped (hook context never reached the model) | Merged into the single leading system message |
+| Same-role neighbours | Sent as-is (Gemma templates reject) | Merged |
+| `tool_result` arrays | Sent as raw JSON of the blocks | Plain text, `is_error` marked |
+| Errors | All `api_error`, no retries, no timeout | Anthropic error types, retries, `PROXY_UPSTREAM_TIMEOUT_MS`, upstream aborted when the client disconnects |
+| `/health` | Crashed (`BASE` undefined) | Reports version, thinking mode, learned no-tool models and context windows |
 
 ## Quick Start
 
@@ -174,6 +192,14 @@ message_start
 | `PROXY_PORT` | `18999` | Proxy port |
 | `NODE_EXTRA_CA_CERTS` | — | Additional CA certificate (for SSL chain repair) |
 | `PROXY_LOG` | `"1"` | `"0"` = errors only |
+| `MODEL_UPSTREAM_MAP` | — | `substring=url,substring=url` per-model upstream |
+| `PROXY_THINKING` | `auto` | `auto` follows Claude Code's `thinking` field, `on` / `off` force it |
+| `PROXY_NO_TOOLS_MODELS` | — | `substring,substring` models that get no `tools` (also learned at runtime) |
+| `PROXY_TOOL_PROMPT` | `native` | `json` restores the v1 JSON tool-call prompt |
+| `PROXY_UPSTREAM_TIMEOUT_MS` | `900000` | Upstream request timeout |
+| `PROXY_RETRIES` | `2` | Retries for 429 / 5xx / network errors |
+
+For a model ID Claude Code does not know, also set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to the model's real window in the wrapper; otherwise Claude Code assumes a default window.
 
 ## Edge Cases
 
@@ -182,6 +208,14 @@ message_start
 - **Streaming vs non-streaming divergence** — Some models behave differently in streaming mode (e.g., omit tool calls). The proxy always uses non-streaming upstream requests and synthesizes SSE.
 - **Orphan `</think>`** — Models may use `</think>` without an opening `<think>` tag. All text before `</think>` is treated as thinking.
 - **Embedded XML/JSON tool calls** — When the model doesn't support native tool calling, it may embed `<tool_call>` XML or ` ```json ``` ` blocks. Both formats are parsed.
+- **Server without a tool parser** — vLLM rejects `tools` with `"auto" tool choice requires --enable-auto-tool-choice`. The proxy remembers the model and retries without tools.
+- **Context errors** — `max_tokens` larger than the window is shrunk and retried; an input larger than the window becomes `prompt is too long`.
+
+## Tests
+
+```bash
+node --test
+```
 
 ## Comparison with Other Solutions
 
@@ -233,6 +267,24 @@ Claude Code'un kullandığı **Anthropic Messages API** ile OpenAI-uyumlu LLM ba
 - **Streaming** — Non-streaming upstream cevabından SSE event sentezi, DeepSeek ile birebir aynı format
 - **Çoklu model** — Farklı modelleri farklı wrapper komutlarla aynı anda kullanabilme
 - **SSL tamiri** — Eksik intermediate CA sertifikalarını `NODE_EXTRA_CA_CERTS` ile tamamlama
+- **Kendini onaran upstream çağrısı (v2)** — araç desteği olmayan modeli öğrenip araçsız yeniden dener, her modelin bağlam penceresini öğrenip `max_tokens`'ı kısar, 429/5xx/ağ hatalarında bekleyerek yeniden dener
+- **Claude Code sıkıştırması (v2)** — pencereyi aşan girdi `prompt is too long: N tokens > M maximum` olarak döner; Claude Code bu mesajla sıkıştırma yapar
+- **Canlı tutulan akış (v2)** — `message_start` hemen gider, upstream çalışırken 10 sn'de bir `ping` atılır
+
+## v2'de neler değişti
+
+| Alan | v1 | v2 |
+|---|---|---|
+| Araç prompt'u | Her sistem prompt'una "JSON kullan, asla XML kullanma" ekleniyordu; şablonun geçmişte gösterdiği XML ile çelişiyordu | Modelin kendi biçimi; eski prompt yalnız `PROXY_TOOL_PROMPT=json` ile |
+| Araç adları | Yalnız `\w+`: `mcp__claude-in-chrome__navigate` gibi MCP araçları ayrıştırılmıyordu | Her ad; bilinmeyen ad metin olarak kalır |
+| Parametre tipleri | Her değer `JSON.parse` ediliyordu: `123` içerikli `content` sayıya dönüyordu | Aracın `input_schema`'sına göre tiplenir |
+| Kesik çıktı | Kapanmamış `</tool_call>` ya da `<think>` metne sızıyordu | Ayrıştırılır |
+| Düşünme | Prompt hilesi | `chat_template_kwargs.enable_thinking` Claude Code'un `thinking` alanını izler (`PROXY_THINKING`), `reasoning_content` desteklenir |
+| `messages` içindeki `role: "system"` | Atılıyordu (kanca bağlamı modele hiç ulaşmıyordu) | Baştaki tek system mesajına eklenir |
+| Art arda aynı rol | Olduğu gibi gidiyordu (Gemma şablonları reddediyor) | Birleştirilir |
+| `tool_result` dizileri | Blokların ham JSON'u gidiyordu | Düz metin, `is_error` işaretli |
+| Hatalar | Hepsi `api_error`, yeniden deneme ve zaman aşımı yok | Anthropic hata tipleri, yeniden deneme, `PROXY_UPSTREAM_TIMEOUT_MS`, istemci koparsa upstream iptal |
+| `/health` | Çöküyordu (`BASE` tanımsız) | Sürüm, düşünme kipi, öğrenilen araçsız modeller ve bağlam pencereleri |
 
 ## Hızlı Başlangıç
 
@@ -388,6 +440,14 @@ message_start
 | `PROXY_PORT` | `18999` | Proxy portu |
 | `NODE_EXTRA_CA_CERTS` | — | Ek CA sertifikası (SSL zincir tamiri için) |
 | `PROXY_LOG` | `"1"` | `"0"` = sadece hatalar |
+| `MODEL_UPSTREAM_MAP` | — | `alt_dize=url,alt_dize=url` modele göre upstream |
+| `PROXY_THINKING` | `auto` | `auto` Claude Code'un `thinking` alanını izler, `on` / `off` zorlar |
+| `PROXY_NO_TOOLS_MODELS` | — | `alt_dize,alt_dize` `tools` gönderilmeyecek modeller (çalışırken de öğrenilir) |
+| `PROXY_TOOL_PROMPT` | `native` | `json` v1'in JSON araç prompt'unu geri getirir |
+| `PROXY_UPSTREAM_TIMEOUT_MS` | `900000` | Upstream istek zaman aşımı |
+| `PROXY_RETRIES` | `2` | 429 / 5xx / ağ hatasında yeniden deneme sayısı |
+
+Claude Code'un tanımadığı bir model adında wrapper'a `CLAUDE_CODE_MAX_CONTEXT_TOKENS` ile modelin gerçek penceresini de yazın; yoksa Claude Code varsayılan bir pencere kabul eder.
 
 ## Edge Case'ler
 
@@ -396,6 +456,14 @@ message_start
 - **Streaming vs non-streaming farkı** — Bazı modeller streaming modda tool call yazmaz. Proxy her zaman non-streaming istek atar, cevabı SSE'ye çevirir.
 - **Yetim `</think>`** — Model `<think>` açılış tag'i olmadan sadece `</think>` kullanabilir. `</think>` öncesindeki tüm text thinking olarak alınır.
 - **Gömülü XML/JSON tool call** — Model native tool calling desteklemediğinde `<tool_call>` XML'i veya ` ```json ``` ` bloğu içinde tool call gömebilir. Her iki format da parse edilir.
+- **Araç ayrıştırıcısı olmayan sunucu** — vLLM `tools` gelince `"auto" tool choice requires --enable-auto-tool-choice` der. Proxy modeli hatırlar ve araçsız yeniden dener.
+- **Bağlam hataları** — Pencereden büyük `max_tokens` kısılıp yeniden denenir; pencereden büyük girdi `prompt is too long` olur.
+
+## Testler
+
+```bash
+node --test
+```
 
 ## Diğer Çözümlerle Karşılaştırma
 
