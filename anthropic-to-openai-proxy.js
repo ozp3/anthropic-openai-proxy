@@ -1,75 +1,108 @@
 #!/usr/bin/env node
 
 /**
- * Anthropic Messages API → OpenAI Chat Completions API Proxy
+ * Anthropic Messages API → OpenAI Chat Completions API Proxy (v2)
  *
- * Claude Code içeriden Anthropic formatında konuşur.
- * Bu proxy, istekleri OpenAI formatına çevirip upstream LLM'e iletir,
- * cevabı tekrar Anthropic formatına dönüştürür.
+ * Claude Code içeriden Anthropic formatında konuşur. Bu proxy istekleri OpenAI
+ * formatına çevirip upstream LLM'e iletir, cevabı tekrar Anthropic formatına çevirir.
  *
- * Handles model-specific response processing:
- *   - Thinking process temizliği (<think>...</think> ve "Thinking Process:" prefix)
- *   - XML/JSON formatındaki gömülü tool call'ları gerçek tool_use bloklarına çevirme
+ * v2 ile gelenler:
+ *   - Modelin kendi araç biçimi (chat template) kullanılır; sistem prompt'una
+ *     "JSON ile çağır, XML kullanma" dayatması eklenmez (geçmişteki XML ile çelişiyordu).
+ *   - XML araç çağrısı ayrıştırıcısı: tire/nokta içeren adlar (mcp__a-b__c),
+ *     kapanmamış etiketler, <tool_call>{json}</tool_call> biçimi; parametreler
+ *     aracın şemasına göre tiplenir ("123" string ise string kalır).
+ *   - Düşünme kontrolü: chat_template_kwargs.enable_thinking (PROXY_THINKING).
+ *   - reasoning_content / reasoning alanları thinking bloğu olur.
+ *   - Araç desteği olmayan modeller hatadan öğrenilir, araçsız yeniden denenir.
+ *   - Bağlam/max_tokens hataları: model penceresi öğrenilir, max_tokens kısılıp
+ *     yeniden denenir; girdi pencereyi aşıyorsa Claude Code'un sıkıştırmayı
+ *     tetiklediği "prompt is too long" hatası döner.
+ *   - 429/5xx ve ağ hatalarında geri çekilmeli yeniden deneme, istemci koparsa iptal.
+ *   - Akış: başlıklar ve message_start hemen gider, beklerken ping atılır;
+ *     hata Anthropic SSE "error" olayı olarak iletilir.
+ *   - tool_result içindeki blok dizileri düz metne çevrilir, is_error işaretlenir.
  *
  * Kullanım: node anthropic-to-openai-proxy.js [port] [upstream-url]
+ *
+ * Ortam değişkenleri:
+ *   LLM_BASE_URL, LLM_API_KEY, LLM_MODEL      upstream
+ *   PROXY_PORT                                 varsayılan 18999
+ *   MODEL_UPSTREAM_MAP                         "alt_dize=url,alt_dize=url"
+ *   PROXY_THINKING                             auto | on | off (varsayılan auto:
+ *                                              Claude Code'un thinking alanını izler)
+ *   PROXY_NO_TOOLS_MODELS                      "alt_dize,alt_dize" araçsız modeller
+ *   PROXY_TOOL_PROMPT                          "json" → eski JSON araç prompt'u
+ *   PROXY_UPSTREAM_TIMEOUT_MS                  varsayılan 900000
+ *   PROXY_RETRIES                              varsayılan 2
+ *   PROXY_LOG=0                                debug log kapalı
  */
 
 const http = require("node:http");
 
+const VERSION = "2";
+
 // ─── Konfigürasyon ───────────────────────────────────────────────────────────
 
 const PORT = parseInt(process.argv[2], 10) || parseInt(process.env.PROXY_PORT, 10) || 18999;
-const UPSTREAM_BASE = process.argv[3] || process.env.LLM_BASE_URL || "https://api.openai.com/v1";
+const UPSTREAM_BASE = (process.argv[3] || process.env.LLM_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
 const UPSTREAM_API_KEY = process.env.LLM_API_KEY || "";
 const UPSTREAM_MODEL = process.env.LLM_MODEL || "gpt-4o";
+const THINKING_MODE = (process.env.PROXY_THINKING || "auto").toLowerCase();
+const TOOL_PROMPT_MODE = (process.env.PROXY_TOOL_PROMPT || "native").toLowerCase();
+const UPSTREAM_TIMEOUT_MS = parseInt(process.env.PROXY_UPSTREAM_TIMEOUT_MS, 10) || 900000;
+const MAX_RETRIES = Number.isFinite(parseInt(process.env.PROXY_RETRIES, 10))
+  ? parseInt(process.env.PROXY_RETRIES, 10)
+  : 2;
+const PING_INTERVAL_MS = 10000;
 
-// Model → Upstream routing: farklı modelleri farklı upstream path'lerine yönlendir
-// Format: "model_substring1=url1,model_substring2=url2"
-// Example: "deep=https://api.example.com/primary/v1,fast=https://api.example.com/secondary/v1"
+// Model → Upstream routing
 const MODEL_ROUTING = {};
-const routingRaw = process.env.MODEL_UPSTREAM_MAP || "";
-routingRaw.split(",").forEach((pair) => {
-  const [key, url] = pair.split("=");
-  if (key && url) MODEL_ROUTING[key.trim()] = url.trim();
+(process.env.MODEL_UPSTREAM_MAP || "").split(",").forEach((pair) => {
+  const i = pair.indexOf("=");
+  if (i > 0) MODEL_ROUTING[pair.slice(0, i).trim()] = pair.slice(i + 1).trim();
 });
 
 function getUpstreamForModel(model) {
-  // Model adında eşleşen substring var mı?
   for (const [pattern, url] of Object.entries(MODEL_ROUTING)) {
-    if (model.includes(pattern)) return url;
+    if ((model || "").includes(pattern)) return url.replace(/\/+$/, "");
   }
   return UPSTREAM_BASE;
 }
+
+// Araç desteği olmayan modeller: ortamdan tohum + çalışırken öğrenilen
+const NO_TOOLS_PATTERNS = (process.env.PROXY_NO_TOOLS_MODELS || "")
+  .split(",").map((x) => x.trim()).filter(Boolean);
+const learnedNoTools = new Set();
+function modelSupportsTools(model) {
+  if (learnedNoTools.has(model)) return false;
+  return !NO_TOOLS_PATTERNS.some((p) => (model || "").includes(p));
+}
+
+// Öğrenilen bağlam pencereleri (model → token)
+const learnedContext = new Map();
 
 const LOG_ENABLED = process.env.PROXY_LOG !== "0";
 
 function log(level, msg, data) {
   if (!LOG_ENABLED && level === "debug") return;
   const ts = new Date().toISOString();
-  const line = `[${ts}] [${level}] ${msg}`;
-  if (level === "error") console.error(line, data || "");
-  else console.error(line, data ? JSON.stringify(data).slice(0, 500) : "");
+  const extra = data === undefined ? "" : typeof data === "string" ? data.slice(0, 800) : JSON.stringify(data).slice(0, 800);
+  console.error(`[${ts}] [${level}] ${msg}`, extra);
 }
 
 // ─── ID üretici ──────────────────────────────────────────────────────────────
 
 let idCounter = 0;
 function genId(prefix) {
-  return `${prefix}_${Date.now()}_${++idCounter}`;
+  return `${prefix}_${Date.now().toString(36)}${(++idCounter).toString(36)}`;
 }
 
-// ─── Model-specific system prompt injection ───────────
+// ─── Eski (isteğe bağlı) JSON araç prompt'u ──────────────────────────────────
 
-const DEFAULT_SYSTEM_INJECT =
-  "You are a helpful assistant with access to tools.\n" +
-  "CRITICAL: When a tool is needed, you MUST output the tool call after </think>.\n" +
-  "Format: </think>\n" +
-  '```json\n' +
-  '{"tool_calls":[{"name":"TOOL_NAME","arguments":{"param":"value"}}]}\n' +
-  '```\n' +
-  "WARNING: If you just describe what tool to use without actually outputting it, the system FAILS.\n" +
-  "NEVER end your response after </think> without either text or a tool call.\n" +
-  "NEVER use <tool_call> XML tags.\n\n";
+const LEGACY_JSON_TOOL_PROMPT =
+  "When a tool is needed, output the tool call after </think> as:\n" +
+  '```json\n{"tool_calls":[{"name":"TOOL_NAME","arguments":{"param":"value"}}]}\n```\n\n';
 
 // ─── Anthropic → OpenAI: Sistem prompt ───────────────────────────────────────
 
@@ -77,60 +110,56 @@ function convertSystemToOpenAI(system) {
   if (!system) return null;
   if (typeof system === "string") return system;
   if (Array.isArray(system)) {
-    return system
-      .filter((b) => b.type === "text")
-      .map((b) => b.text)
-      .join("\n\n");
+    return system.filter((b) => b.type === "text").map((b) => b.text).join("\n\n");
   }
   return null;
 }
 
 // ─── Anthropic → OpenAI: Mesaj dönüşümü ──────────────────────────────────────
 
-function convertContentBlockToOpenAI(block) {
-  switch (block.type) {
-    case "text":
-      return { type: "text", text: block.text };
-    case "image":
-      return {
-        type: "image_url",
-        image_url: {
-          url: `data:${block.source?.media_type || "image/png"};base64,${block.source?.data || ""}`,
-          detail: "auto",
-        },
-      };
-    case "tool_use":
-      return {
-        type: "tool_call",
-        id: block.id,
-        name: block.name,
-        arguments: JSON.stringify(block.input),
-      };
-    case "tool_result":
-      return {
-        type: "tool_result",
-        tool_use_id: block.tool_use_id,
-        content: typeof block.content === "string" ? block.content : JSON.stringify(block.content),
-      };
-    default:
-      return null;
-  }
+function imageBlockToOpenAI(img) {
+  if (img.source?.type === "url") return { type: "image_url", image_url: { url: img.source.url } };
+  return {
+    type: "image_url",
+    image_url: { url: `data:${img.source?.media_type || "image/png"};base64,${img.source?.data || ""}` },
+  };
+}
+
+/** tool_result içeriğini düz metne çevirir (blok dizisini JSON'a gömmek yerine). */
+function toolResultToText(tr) {
+  let text;
+  if (typeof tr.content === "string") text = tr.content;
+  else if (Array.isArray(tr.content)) {
+    text = tr.content
+      .map((b) => {
+        if (b.type === "text") return b.text || "";
+        if (b.type === "image") return "[image]";
+        return JSON.stringify(b);
+      })
+      .join("\n");
+  } else if (tr.content) text = JSON.stringify(tr.content);
+  else text = "";
+  if (tr.is_error) text = `Error: ${text}`;
+  return text;
 }
 
 function convertAnthropicMessages(messages) {
-  const openaiMsgs = [];
+  const out = [];
 
-  for (const msg of messages) {
-    if (typeof msg.content === "string") {
-      openaiMsgs.push({
-        role: msg.role,
-        content: msg.content,
-      });
+  for (const msg of messages || []) {
+    // Claude Code kanca bağlamını messages içinde role:"system" olarak gönderebiliyor;
+    // convertRequest bunları baştaki tek system mesajına taşır.
+    if (msg.role === "system") {
+      const t = typeof msg.content === "string" ? msg.content : convertSystemToOpenAI(msg.content);
+      if (t) out.push({ role: "system", content: t });
       continue;
     }
-
+    if (typeof msg.content === "string") {
+      out.push({ role: msg.role, content: msg.content });
+      continue;
+    }
     if (!Array.isArray(msg.content)) {
-      openaiMsgs.push({ role: msg.role, content: "" });
+      out.push({ role: msg.role, content: "" });
       continue;
     }
 
@@ -139,76 +168,44 @@ function convertAnthropicMessages(messages) {
     const toolResultBlocks = msg.content.filter((b) => b.type === "tool_result");
     const imageBlocks = msg.content.filter((b) => b.type === "image");
 
-    // Tool result → role: "tool" mesajı
-    for (const tr of toolResultBlocks) {
-      const content =
-        typeof tr.content === "string"
-          ? tr.content
-          : tr.content
-          ? JSON.stringify(tr.content)
-          : "";
-      openaiMsgs.push({
-        role: "tool",
-        tool_call_id: tr.tool_use_id,
-        content: content,
-      });
-    }
-
-    // Assistant mesajı: text + tool_calls bir arada olabilir
     if (msg.role === "assistant") {
       const textContent = textBlocks.map((b) => b.text).join("");
-      const msgObj = { role: "assistant" };
-      if (textContent) msgObj.content = textContent;
-      else msgObj.content = null;
-
+      const m = { role: "assistant", content: textContent || null };
       if (toolUseBlocks.length > 0) {
-        msgObj.tool_calls = toolUseBlocks.map((tu) => ({
+        m.tool_calls = toolUseBlocks.map((tu) => ({
           id: tu.id,
           type: "function",
-          function: {
-            name: tu.name,
-            arguments: JSON.stringify(tu.input),
-          },
+          function: { name: tu.name, arguments: JSON.stringify(tu.input || {}) },
         }));
+      } else if (!textContent) {
+        m.content = "";
       }
-      openaiMsgs.push(msgObj);
+      out.push(m);
       continue;
     }
 
-    // User mesajı: text + image olabilir
-    if (msg.role === "user") {
-      if (imageBlocks.length > 0 && textBlocks.length === 0) {
-        const contentArr = [];
-        for (const img of imageBlocks) {
-          contentArr.push({
-            type: "image_url",
-            image_url: {
-              url: `data:${img.source?.media_type || "image/png"};base64,${img.source?.data || ""}`,
-            },
-          });
-        }
-        openaiMsgs.push({ role: "user", content: contentArr });
-      } else if (imageBlocks.length > 0) {
-        const contentArr = textBlocks.map((b) => ({ type: "text", text: b.text }));
-        for (const img of imageBlocks) {
-          contentArr.push({
-            type: "image_url",
-            image_url: {
-              url: `data:${img.source?.media_type || "image/png"};base64,${img.source?.data || ""}`,
-            },
-          });
-        }
-        openaiMsgs.push({ role: "user", content: contentArr });
-      } else {
-        openaiMsgs.push({
-          role: "user",
-          content: textBlocks.map((b) => b.text).join(""),
-        });
+    // user: önce tool sonuçları (OpenAI sırası: assistant.tool_calls → tool mesajları)
+    for (const tr of toolResultBlocks) {
+      out.push({ role: "tool", tool_call_id: tr.tool_use_id, content: toolResultToText(tr) });
+      // tool_result içindeki görseller tool mesajında taşınamaz → ayrı user mesajı
+      if (Array.isArray(tr.content)) {
+        const imgs = tr.content.filter((b) => b.type === "image");
+        if (imgs.length) out.push({ role: "user", content: imgs.map(imageBlockToOpenAI) });
       }
+    }
+
+    if (textBlocks.length === 0 && imageBlocks.length === 0) continue;
+
+    if (imageBlocks.length > 0) {
+      const arr = textBlocks.map((b) => ({ type: "text", text: b.text }));
+      for (const img of imageBlocks) arr.push(imageBlockToOpenAI(img));
+      out.push({ role: "user", content: arr });
+    } else {
+      out.push({ role: "user", content: textBlocks.map((b) => b.text).join("\n\n") });
     }
   }
 
-  return openaiMsgs;
+  return out;
 }
 
 // ─── Anthropic → OpenAI: Tool tanımları ──────────────────────────────────────
@@ -219,11 +216,7 @@ function convertToolsToOpenAI(tools) {
     .filter((t) => t.type === "custom" || !t.type || t.type === "function")
     .map((t) => ({
       type: "function",
-      function: {
-        name: t.name,
-        description: t.description || "",
-        parameters: t.input_schema || {},
-      },
+      function: { name: t.name, description: t.description || "", parameters: t.input_schema || { type: "object", properties: {} } },
     }));
 }
 
@@ -231,808 +224,602 @@ function convertToolsToOpenAI(tools) {
 
 function mapFinishReason(reason) {
   switch (reason) {
-    case "stop":
-      return "end_turn";
     case "length":
       return "max_tokens";
     case "tool_calls":
       return "tool_use";
-    case "content_filter":
-      return "end_turn";
     default:
       return "end_turn";
   }
 }
 
-// ─── Response processing: thinking → Anthropic thinking block, tool call parse ──
+// ─── Cevap ayrıştırma: thinking + gömülü araç çağrıları ─────────────────────
+
+/** Şemaya göre parametre değerini tipler. */
+function coerceParam(raw, propSchema) {
+  const value = raw.replace(/^\n/, "").replace(/\n$/, "");
+  const t = propSchema?.type;
+  const types = Array.isArray(t) ? t : t ? [t] : [];
+  if (types.length === 1 && types[0] === "string") return value;
+  const trimmed = value.trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch {}
+  if (types.includes("number") || types.includes("integer")) {
+    const n = Number(trimmed);
+    if (!Number.isNaN(n)) return n;
+  }
+  if (types.includes("boolean")) {
+    if (/^true$/i.test(trimmed)) return true;
+    if (/^false$/i.test(trimmed)) return false;
+  }
+  return value;
+}
+
+const PARAM_RE = /<parameter=([^>\s]+)\s*>([\s\S]*?)(?:<\/parameter>|(?=<parameter=)|$(?![\s\S]))/g;
 
 /**
- * Processes model text output:
- * - <think>...</think> → ayrı thinking block'ları olarak çıkarır
- * - XML/JSON gömülü tool call'ları parse eder
- *
+ * Model metnini işler.
+ * @param {string} rawText
+ * @param {Map<string, object>} toolSchemas  ad → input_schema (yalnız istekte araç varsa dolu)
  * Dönüş: { cleanText, thinkingBlocks: string[], toolCalls: Array<{id, name, input}> }
  */
-function cleanResponse(rawText) {
+function cleanResponse(rawText, toolSchemas) {
   let text = rawText || "";
   const thinkingBlocks = [];
   const toolCalls = [];
 
-  // ── Adım 0: <think>...</think> → thinking block'ları olarak ayır ──
-  const thinkRegex = /<think>([\s\S]*?)<\/think>/gi;
-  let thinkMatch;
-  while ((thinkMatch = thinkRegex.exec(text)) !== null) {
-    const thinkingContent = thinkMatch[1].trim();
-    if (thinkingContent) {
-      thinkingBlocks.push(thinkingContent);
-    }
+  // ── Düşünme: <think>…</think> ve açılışı olmayan …</think> ──
+  text = text.replace(/<think>([\s\S]*?)<\/think>/gi, (_, inner) => {
+    if (inner.trim()) thinkingBlocks.push(inner.trim());
+    return "";
+  });
+  const orphan = text.indexOf("</think>");
+  if (orphan !== -1) {
+    const t = text.slice(0, orphan).replace(/^\s*<think>/i, "").trim();
+    if (t) thinkingBlocks.push(t);
+    text = text.slice(orphan + "</think>".length);
   }
-  // <think> bloklarını text'ten kaldır
-  text = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
-
-  // Model bazen <think> açılış tag'i olmadan </think> kullanabiliyor
-  // </think> öncesindeki text'i thinking olarak al
-  const orphanThinkClose = text.indexOf("</think>");
-  if (orphanThinkClose !== -1) {
-    const orphanThinking = text.slice(0, orphanThinkClose).trim();
-    if (orphanThinking) {
-      thinkingBlocks.push(orphanThinking);
-    }
-    text = text.slice(orphanThinkClose + 8); // "</think>" sonrası
+  // Kapanmamış <think> (max_tokens'ta kesilmiş): tamamı düşünmedir
+  const openOnly = text.search(/<think>/i);
+  if (openOnly !== -1) {
+    const t = text.slice(openOnly + 7).trim();
+    if (t) thinkingBlocks.push(t);
+    text = text.slice(0, openOnly);
   }
 
-  // ── Adım 1: XML <tool_call> / <tool_call> parse ──
-  const xmlToolCallRegex =
-    /<tool_?call>\s*<function=(\w+)>([\s\S]*?)<\/function>\s*<\/tool_?call>/g;
-  let xmlMatch;
-  while ((xmlMatch = xmlToolCallRegex.exec(text)) !== null) {
-    const funcName = xmlMatch[1];
-    const paramsBlock = xmlMatch[2];
+  const hasTools = toolSchemas && toolSchemas.size > 0;
+  const known = (name) => !hasTools || toolSchemas.has(name);
+
+  // ── Qwen XML: <tool_call><function=AD><parameter=P>…</parameter></function></tool_call> ──
+  // Kapanış etiketleri metnin sonunda eksik olabilir.
+  const xmlRe = /<tool_call>\s*<function=([^>\s]+)\s*>([\s\S]*?)(?:<\/function>\s*(?:<\/tool_call>|$)|<\/tool_call>|$(?![\s\S]))/g;
+  text = text.replace(xmlRe, (whole, name, body) => {
+    if (!known(name)) return whole;
+    const schema = toolSchemas?.get(name);
     const input = {};
-
-    const paramRegex = /<parameter=(\w+)>\s*([\s\S]*?)\s*<\/parameter>/g;
-    let paramMatch;
-    while ((paramMatch = paramRegex.exec(paramsBlock)) !== null) {
-      const pName = paramMatch[1];
-      let pValue = paramMatch[2].trim();
-      try { pValue = JSON.parse(pValue); } catch {}
-      input[pName] = pValue;
+    for (const m of body.matchAll(PARAM_RE)) {
+      input[m[1]] = coerceParam(m[2], schema?.properties?.[m[1]]);
     }
+    toolCalls.push({ id: genId("toolu"), name, input });
+    return "";
+  });
 
-    toolCalls.push({
-      id: genId("toolu"),
-      name: funcName,
-      input: input,
-    });
-  }
-
-  // XML tool call'ları text'ten kaldır
-  text = text.replace(
-    /<tool_?call>\s*<function=\w+>[\s\S]*?<\/function>\s*<\/tool_?call>/g,
-    ""
-  );
-
-  // ── Adım 2: JSON ```json tool_calls parse ──
-  const jsonBlockRegex = /```json\s*(\{[\s\S]*?\})\s*```/g;
-  let jsonMatch;
-  while ((jsonMatch = jsonBlockRegex.exec(text)) !== null) {
+  // ── Hermes: <tool_call>{"name":…, "arguments":{…}}</tool_call> ──
+  text = text.replace(/<tool_call>\s*(\{[\s\S]*?\})\s*(?:<\/tool_call>|$(?![\s\S]))/g, (whole, json) => {
     try {
-      const parsed = JSON.parse(jsonMatch[1]);
-      if (parsed.tool_calls && Array.isArray(parsed.tool_calls)) {
-        for (const tc of parsed.tool_calls) {
-          toolCalls.push({
-            id: genId("toolu"),
-            name: tc.name,
-            input: tc.arguments || {},
-          });
+      const obj = JSON.parse(json);
+      const args = typeof obj.arguments === "string" ? JSON.parse(obj.arguments) : obj.arguments || obj.parameters || {};
+      if (obj.name && known(obj.name)) {
+        toolCalls.push({ id: genId("toolu"), name: obj.name, input: args });
+        return "";
+      }
+    } catch {}
+    return whole;
+  });
+
+  // ── Eski JSON blok biçimi: ```json {"tool_calls":[…]} ``` ──
+  text = text.replace(/```json\s*(\{[\s\S]*?\})\s*```/g, (whole, json) => {
+    try {
+      const obj = JSON.parse(json);
+      if (Array.isArray(obj.tool_calls)) {
+        const calls = obj.tool_calls.filter((tc) => tc.name && known(tc.name));
+        if (calls.length === obj.tool_calls.length && calls.length > 0) {
+          for (const tc of calls) toolCalls.push({ id: genId("toolu"), name: tc.name, input: tc.arguments || {} });
+          return "";
         }
       }
-    } catch {
-      // Parse edilemezse boşver
-    }
-  }
+    } catch {}
+    return whole;
+  });
 
-  // JSON bloklarını text'ten kaldır
-  text = text.replace(/```json\s*\{[\s\S]*?\}\s*```/g, "");
-
-  // ── Adım 3: Boşlukları temizle ──
-  text = text.trim();
-
+  text = text.replace(/^\s*Thinking Process:\s*$/m, "").trim();
   return { cleanText: text, thinkingBlocks, toolCalls };
 }
 
-// ─── OpenAI → Anthropic: Non-streaming cevap ─────────────────────────────────
-
-function convertOpenAIResponse(openaiResp, originalModel) {
+/** OpenAI cevabından Anthropic content bloklarını üretir (akışlı/akışsız ortak). */
+function buildContentBlocks(openaiResp, toolSchemas) {
   const choice = openaiResp.choices?.[0];
-  if (!choice) {
-    return {
+  const msg = choice?.message || {};
+  const blocks = [];
+
+  const reasoning = msg.reasoning_content || msg.reasoning;
+  if (typeof reasoning === "string" && reasoning.trim()) {
+    blocks.push({ type: "thinking", thinking: reasoning.trim(), signature: "" });
+  }
+
+  const { cleanText, thinkingBlocks, toolCalls } = cleanResponse(
+    typeof msg.content === "string" ? msg.content : "",
+    toolSchemas
+  );
+  for (const t of thinkingBlocks) blocks.push({ type: "thinking", thinking: t, signature: "" });
+  if (cleanText) blocks.push({ type: "text", text: cleanText });
+
+  if (Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      let input = {};
+      try {
+        input = JSON.parse(tc.function?.arguments || "{}");
+      } catch {}
+      blocks.push({ type: "tool_use", id: tc.id || genId("toolu"), name: tc.function?.name, input });
+    }
+  }
+  for (const tc of toolCalls) blocks.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.input });
+
+  const hasToolUse = blocks.some((b) => b.type === "tool_use");
+  // Yalnız düşünme varsa Claude Code boş cevap görmesin
+  if (!blocks.some((b) => b.type === "text" || b.type === "tool_use")) {
+    blocks.push({ type: "text", text: "" });
+  }
+  const stopReason = hasToolUse ? "tool_use" : mapFinishReason(choice?.finish_reason);
+  const usage = {
+    input_tokens: openaiResp.usage?.prompt_tokens || 0,
+    output_tokens: openaiResp.usage?.completion_tokens || 0,
+  };
+  return { blocks, stopReason, usage };
+}
+
+// ─── Anthropic isteği → OpenAI isteği ────────────────────────────────────────
+
+function wantsThinking(anthropicBody) {
+  if (THINKING_MODE === "on") return true;
+  if (THINKING_MODE === "off") return false;
+  const t = anthropicBody.thinking?.type;
+  return t === "enabled" || t === "adaptive";
+}
+
+function convertRequest(anthropicBody, opts = {}) {
+  const model = anthropicBody.model || UPSTREAM_MODEL;
+  const messages = convertAnthropicMessages(anthropicBody.messages);
+  const toolsAllowed = !opts.noTools && modelSupportsTools(model);
+  const tools = toolsAllowed ? convertToolsToOpenAI(anthropicBody.tools) : undefined;
+
+  let systemText = convertSystemToOpenAI(anthropicBody.system) || "";
+  if (tools && tools.length && TOOL_PROMPT_MODE === "json") {
+    systemText = LEGACY_JSON_TOOL_PROMPT + systemText;
+  }
+
+  // Tek system mesajı, en başta (vLLM şablonları bunu ister)
+  const otherSystem = messages.filter((m) => m.role === "system").map((m) => m.content);
+  const rest = messages.filter((m) => m.role !== "system");
+  const sys = [systemText, ...otherSystem].filter(Boolean).join("\n\n");
+  const finalMessages = sys ? [{ role: "system", content: sys }, ...mergeSameRole(rest)] : mergeSameRole(rest);
+
+  const req = {
+    model,
+    messages: finalMessages,
+    stream: false,
+  };
+
+  let maxTokens = anthropicBody.max_tokens;
+  if (opts.maxTokens) maxTokens = opts.maxTokens;
+  if (maxTokens) req.max_tokens = maxTokens;
+  if (anthropicBody.temperature !== undefined) req.temperature = anthropicBody.temperature;
+  if (anthropicBody.top_p !== undefined) req.top_p = anthropicBody.top_p;
+  if (anthropicBody.stop_sequences?.length) req.stop = anthropicBody.stop_sequences;
+
+  if (!opts.noTemplateKwargs) {
+    req.chat_template_kwargs = { enable_thinking: wantsThinking(anthropicBody) };
+  }
+
+  if (tools && tools.length) {
+    req.tools = tools;
+    const tc = anthropicBody.tool_choice;
+    if (tc?.type === "auto") req.tool_choice = "auto";
+    else if (tc?.type === "any") req.tool_choice = "required";
+    else if (tc?.type === "none") req.tool_choice = "none";
+    else if (tc?.type === "tool" && tc.name) req.tool_choice = { type: "function", function: { name: tc.name } };
+  }
+
+  return req;
+}
+
+/**
+ * Art arda gelen aynı roldeki user/assistant mesajlarını birleştirir
+ * (Gemma gibi şablonlar user/assistant sırasının değişmesini zorunlu tutar).
+ * tool mesajlarına ve tool_calls taşıyan assistant mesajlarına dokunmaz.
+ */
+function mergeSameRole(msgs) {
+  const toParts = (c) => (typeof c === "string" ? (c ? [{ type: "text", text: c }] : []) : c || []);
+  const out = [];
+  for (const m of msgs) {
+    const prev = out[out.length - 1];
+    const mergeable =
+      prev && prev.role === m.role && (m.role === "user" || m.role === "assistant") && !prev.tool_calls && !m.tool_calls;
+    if (!mergeable) {
+      out.push({ ...m });
+      continue;
+    }
+    if (typeof prev.content === "string" && typeof m.content === "string") {
+      prev.content = [prev.content, m.content].filter(Boolean).join("\n\n");
+    } else {
+      prev.content = [...toParts(prev.content), ...toParts(m.content)];
+    }
+  }
+  return out;
+}
+
+function toolSchemaMap(anthropicBody, openaiReq) {
+  const map = new Map();
+  if (!openaiReq.tools) return map;
+  for (const t of anthropicBody.tools || []) {
+    if (t.name) map.set(t.name, t.input_schema || {});
+  }
+  return map;
+}
+
+// ─── Upstream çağrısı: yeniden deneme + hata öğrenme ────────────────────────
+
+class UpstreamError extends Error {
+  constructor(status, body, anthropicType, message) {
+    super(message);
+    this.status = status;
+    this.body = body;
+    this.anthropicType = anthropicType;
+  }
+}
+
+function anthropicErrorType(status) {
+  if (status === 400 || status === 413 || status === 422) return "invalid_request_error";
+  if (status === 401) return "authentication_error";
+  if (status === 403) return "permission_error";
+  if (status === 404) return "not_found_error";
+  if (status === 429) return "rate_limit_error";
+  if (status === 529 || status === 503) return "overloaded_error";
+  return "api_error";
+}
+
+/** Bağlam hatasını çözümler: {ctx, input, requested} */
+function parseContextError(text) {
+  let m = text.match(/input \((\d+) tokens\) is longer than the model's context length \((\d+) tokens\)/i);
+  if (m) return { ctx: +m[2], input: +m[1] };
+  m = text.match(/maximum context length of (\d+) tokens[\s\S]*?(\d+) tokens from the input messages and (\d+) tokens for the completion/i);
+  if (m) return { ctx: +m[1], input: +m[2], requested: +m[3] };
+  m = text.match(/maximum context length (?:is|of) (\d+)[\s\S]*?(?:requested|resulted in) (\d+) tokens/i);
+  if (m) return { ctx: +m[1], total: +m[2] };
+  m = text.match(/max_tokens=(\d+)\s*cannot be greater than max_model_len(?:=max_total_tokens)?=(\d+)/i);
+  if (m) return { ctx: +m[2], requested: +m[1] };
+  m = text.match(/(?:input|prompt)[^.]*?(\d+) tokens[^.]*?(?:maximum|limit)[^.]*?(\d+)/i);
+  if (m && /too long|exceed/i.test(text)) return { ctx: +m[2], input: +m[1] };
+  return null;
+}
+
+function estimateInputTokens(openaiReq) {
+  const s = JSON.stringify(openaiReq.messages) + (openaiReq.tools ? JSON.stringify(openaiReq.tools) : "");
+  return Math.ceil(s.length / 3);
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function callUpstream(anthropicBody, signal) {
+  const model = anthropicBody.model || UPSTREAM_MODEL;
+  const opts = {};
+  const ctx = learnedContext.get(model);
+  if (ctx && anthropicBody.max_tokens) {
+    const est = estimateInputTokens(convertRequest(anthropicBody));
+    const room = ctx - est - 256;
+    if (room > 0 && room < anthropicBody.max_tokens) opts.maxTokens = Math.max(1024, room);
+  }
+
+  let attempt = 0;
+  let netRetries = 0;
+  for (;;) {
+    attempt++;
+    const openaiReq = convertRequest(anthropicBody, opts);
+    const url = `${getUpstreamForModel(model)}/chat/completions`;
+    log("debug", `→ upstream #${attempt}`, {
+      model,
+      msgs: openaiReq.messages.length,
+      tools: openaiReq.tools?.length || 0,
+      max_tokens: openaiReq.max_tokens,
+      thinking: openaiReq.chat_template_kwargs?.enable_thinking,
+      cc_thinking: anthropicBody.thinking?.type,
+    });
+
+    let resp;
+    try {
+      resp = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(UPSTREAM_API_KEY ? { Authorization: `Bearer ${UPSTREAM_API_KEY}` } : {}),
+        },
+        body: JSON.stringify(openaiReq),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)]),
+      });
+    } catch (e) {
+      if (signal.aborted) throw e;
+      if (netRetries < MAX_RETRIES) {
+        netRetries++;
+        log("error", `Ağ hatası, yeniden deneniyor (${netRetries})`, e.message);
+        await sleep(1000 * 2 ** netRetries);
+        continue;
+      }
+      throw new UpstreamError(502, "", "api_error", `Upstream bağlantı hatası: ${e.message}`);
+    }
+
+    if (resp.ok) {
+      const json = await resp.json();
+      return { json, openaiReq };
+    }
+
+    const errText = await resp.text();
+    log("error", `Upstream ${resp.status}`, errText);
+
+    if (attempt > 6) {
+      throw new UpstreamError(resp.status, errText, anthropicErrorType(resp.status), `Upstream returned ${resp.status}: ${errText.slice(0, 500)}`);
+    }
+
+    // Araç desteği yok → öğren, araçsız tekrar
+    if (resp.status === 400 && /tool[_ ]choice requires|tool-call-parser|does not support (tools|function)/i.test(errText) && openaiReq.tools) {
+      learnedNoTools.add(model);
+      opts.noTools = true;
+      log("info", `Araç desteği yok, öğrenildi: ${model}`);
+      continue;
+    }
+
+    // chat_template_kwargs reddedildi → bir daha gönderme
+    if (resp.status === 400 && /chat_template_kwargs|enable_thinking/i.test(errText) && !opts.noTemplateKwargs) {
+      opts.noTemplateKwargs = true;
+      continue;
+    }
+
+    // Bağlam / max_tokens
+    const ce = resp.status === 400 ? parseContextError(errText) : null;
+    if (ce) {
+      learnedContext.set(model, ce.ctx);
+      const input = ce.input ?? (ce.total && ce.requested ? ce.total - ce.requested : undefined) ?? estimateInputTokens(openaiReq);
+      const room = ce.ctx - input - 256;
+      if (ce.input !== undefined && ce.input >= ce.ctx - 1024) {
+        // Girdi pencereye sığmıyor → Claude Code'un tanıdığı mesaj (otomatik sıkıştırma)
+        throw new UpstreamError(400, errText, "invalid_request_error", `prompt is too long: ${ce.input} tokens > ${ce.ctx} maximum`);
+      }
+      const next = Math.max(1024, Math.min(room, (openaiReq.max_tokens || room) - 1));
+      if (next < (openaiReq.max_tokens || Infinity)) {
+        log("info", `max_tokens kısılıyor: ${openaiReq.max_tokens} → ${next} (pencere ${ce.ctx})`);
+        opts.maxTokens = next;
+        continue;
+      }
+      throw new UpstreamError(400, errText, "invalid_request_error", `prompt is too long: ${input} tokens > ${ce.ctx} maximum`);
+    }
+
+    // Geçici hatalar
+    if ((resp.status === 429 || resp.status >= 500) && netRetries < MAX_RETRIES) {
+      netRetries++;
+      const ra = parseInt(resp.headers.get("retry-after"), 10);
+      await sleep(Number.isFinite(ra) ? Math.min(ra, 30) * 1000 : 1000 * 2 ** netRetries);
+      continue;
+    }
+
+    throw new UpstreamError(resp.status, errText, anthropicErrorType(resp.status), `Upstream returned ${resp.status}: ${errText.slice(0, 500)}`);
+  }
+}
+
+// ─── İstek işleyiciler ───────────────────────────────────────────────────────
+
+function sendJsonError(res, status, type, message) {
+  if (res.headersSent) return;
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ type: "error", error: { type, message } }));
+}
+
+function clientAbortSignal(res) {
+  const ac = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) ac.abort();
+  });
+  return ac.signal;
+}
+
+async function handleNonStreaming(res, body) {
+  const signal = clientAbortSignal(res);
+  try {
+    const { json, openaiReq } = await callUpstream(body, signal);
+    const { blocks, stopReason, usage } = buildContentBlocks(json, toolSchemaMap(body, openaiReq));
+    const out = {
       id: genId("msg"),
       type: "message",
       role: "assistant",
-      model: originalModel,
-      content: [{ type: "text", text: "" }],
-      stop_reason: "end_turn",
+      model: body.model,
+      content: blocks,
+      stop_reason: stopReason,
       stop_sequence: null,
-      usage: {
-        input_tokens: openaiResp.usage?.prompt_tokens || 0,
-        output_tokens: openaiResp.usage?.completion_tokens || 0,
-      },
+      usage,
     };
-  }
-
-  const msg = choice.message;
-  const content = [];
-
-  // ── Önce native tool_calls kontrol et (destekleyen modeller için) ──
-  if (msg.tool_calls && msg.tool_calls.length > 0) {
-    // Text varsa ekle
-    if (msg.content) {
-      content.push({ type: "text", text: msg.content });
-    }
-    for (const tc of msg.tool_calls) {
-      let input;
-      try {
-        input = JSON.parse(tc.function.arguments);
-      } catch {
-        input = {};
-      }
-      content.push({
-        type: "tool_use",
-        id: tc.id,
-        name: tc.function.name,
-        input: input,
-      });
-    }
-  } else if (msg.content) {
-    // Text: extract thinking ve tool call'ları ayıkla
-    const { cleanText, thinkingBlocks, toolCalls } = cleanResponse(msg.content);
-
-    // Thinking bloklarını Anthropic formatında ekle (DeepSeek: signature="" boş)
-    for (const thinking of thinkingBlocks) {
-      content.push({
-        type: "thinking",
-        thinking: thinking,
-        signature: "",
-      });
-    }
-
-    if (cleanText) {
-      content.push({ type: "text", text: cleanText });
-    }
-
-    for (const tc of toolCalls) {
-      content.push({
-        type: "tool_use",
-        id: tc.id,
-        name: tc.name,
-        input: tc.input,
-      });
-    }
-  }
-
-  if (content.length === 0) {
-    content.push({ type: "text", text: "" });
-  }
-
-  const stopReason = content.some((b) => b.type === "tool_use")
-    ? "tool_use"
-    : mapFinishReason(choice.finish_reason);
-
-  return {
-    id: openaiResp.id || genId("msg"),
-    type: "message",
-    role: "assistant",
-    model: originalModel,
-    content: content,
-    stop_reason: stopReason,
-    stop_sequence: null,
-    usage: {
-      input_tokens: openaiResp.usage?.prompt_tokens || 0,
-      output_tokens: openaiResp.usage?.completion_tokens || 0,
-    },
-  };
-}
-
-// ─── OpenAI → Anthropic: Streaming cevap (SSE) ───────────────────────────────
-
-class StreamingConverter {
-  constructor(messageId, model, res) {
-    this.msgId = messageId;
-    this.model = model;
-    this.res = res;
-
-    this.phase = "init"; // init | started | in_text | in_tool | done
-    this.blockIndex = 0;
-
-    // Text buffer: tüm text deltalarını biriktir, stream sonunda işle
-    this.textBuffer = "";
-
-    // Token sayıları
-    this.inputTokens = 0;
-    this.outputTokens = 0;
-
-    // Finish reason
-    this.finishReason = null;
-  }
-
-  emitSSE(event, data) {
-    try {
-      this.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    } catch (e) {
-      log("error", "SSE write failed", e.message);
-    }
-  }
-
-  processChunk(chunk) {
-    try {
-      if (!chunk.choices || chunk.choices.length === 0) return;
-
-      if (chunk.usage) {
-        this.inputTokens = chunk.usage.prompt_tokens || this.inputTokens;
-        this.outputTokens = chunk.usage.completion_tokens || this.outputTokens;
-      }
-
-      const delta = chunk.choices[0].delta;
-      if (!delta) return;
-
-      // Text delta → buffer'a ekle
-      if (delta.content) {
-        this.textBuffer += delta.content;
-      }
-
-      // Native tool_call delta (destekleyen modeller için)
-      if (delta.tool_calls && delta.tool_calls.length > 0) {
-        // Bu model native tool call kullanmıyor, ama destekleyen bir model
-        // gelirse diye burayı işlevsel tutalım
-        this._handleNativeToolCallDelta(delta.tool_calls);
-      }
-
-      // Finish
-      if (delta.finish_reason !== undefined && delta.finish_reason !== null) {
-        this.finishReason = delta.finish_reason;
-      }
-    } catch (e) {
-      log("error", "Chunk processing error", e.message);
-    }
-  }
-
-  _handleNativeToolCallDelta(_toolCalls) {
-    // Native tool call delta işleme — şimdilik gerekmiyor
-    // Reserved for models with native tool call delta support
-  }
-
-  /**
-   * Stream bittiğinde çağrılır.
-   * Buffer'daki text'i temizler ve tüm Anthropic SSE event'lerini basar.
-   */
-  finalize() {
-    // Text'i temizle, thinking ve tool call'ları ayıkla
-    const { cleanText, thinkingBlocks, toolCalls } = cleanResponse(this.textBuffer);
-
-    // message_start
-    if (this.phase === "init") {
-      this.phase = "started";
-      this.emitSSE("message_start", {
-        type: "message_start",
-        message: {
-          id: this.msgId,
-          type: "message",
-          role: "assistant",
-          model: this.model,
-          content: [],
-          stop_reason: null,
-          stop_sequence: null,
-          usage: { input_tokens: this.inputTokens, output_tokens: 0 },
-        },
-      });
-    }
-
-    // Thinking blokları (DeepSeek formatıyla birebir aynı)
-    for (const thinking of thinkingBlocks) {
-      // DeepSeek: content_block_start.thinking="" ve signature=""
-      this.emitSSE("content_block_start", {
-        type: "content_block_start",
-        index: this.blockIndex,
-        content_block: { type: "thinking", thinking: "", signature: "" },
-      });
-
-      // DeepSeek gibi küçük chunk'lar halinde gönder
-      let pos = 0;
-      while (pos < thinking.length) {
-        // DeepSeek benzeri: chunk boyutu 3-12 karakter arası
-        const chunkLen = Math.min(3 + (thinking.length - pos) % 10, thinking.length - pos);
-        const chunk = thinking.slice(pos, pos + chunkLen);
-        pos += chunkLen;
-        this.emitSSE("content_block_delta", {
-          type: "content_block_delta",
-          index: this.blockIndex,
-          delta: { type: "thinking_delta", thinking: chunk },
-        });
-      }
-
-      this.emitSSE("content_block_stop", {
-        type: "content_block_stop",
-        index: this.blockIndex,
-      });
-      this.blockIndex++;
-    }
-
-    // Text bloğu
-    if (cleanText) {
-      this.emitSSE("content_block_start", {
-        type: "content_block_start",
-        index: this.blockIndex,
-        content_block: { type: "text", text: "" },
-      });
-
-      this.emitSSE("content_block_delta", {
-        type: "content_block_delta",
-        index: this.blockIndex,
-        delta: { type: "text_delta", text: cleanText },
-      });
-
-      this.emitSSE("content_block_stop", {
-        type: "content_block_stop",
-        index: this.blockIndex,
-      });
-      this.blockIndex++;
-    }
-
-    // Tool use blokları
-    for (const tc of toolCalls) {
-      const blockIdx = this.blockIndex;
-      this.blockIndex++;
-
-      this.emitSSE("content_block_start", {
-        type: "content_block_start",
-        index: blockIdx,
-        content_block: {
-          type: "tool_use",
-          id: tc.id,
-          name: tc.name,
-          input: {},
-        },
-      });
-
-      this.emitSSE("content_block_delta", {
-        type: "content_block_delta",
-        index: blockIdx,
-        delta: {
-          type: "input_json_delta",
-          partial_json: JSON.stringify(tc.input),
-        },
-      });
-
-      this.emitSSE("content_block_stop", {
-        type: "content_block_stop",
-        index: blockIdx,
-      });
-    }
-
-    // Stop reason belirle
-    const stopReason = toolCalls.length > 0
-      ? "tool_use"
-      : mapFinishReason(this.finishReason || "stop");
-
-    this.emitSSE("message_delta", {
-      type: "message_delta",
-      delta: {
-        stop_reason: stopReason,
-        stop_sequence: null,
-      },
-      usage: { output_tokens: this.outputTokens || 0 },
-    });
-
-    this.emitSSE("message_stop", {
-      type: "message_stop",
-    });
-
-    this.phase = "done";
-  }
-}
-
-// ─── Anthropik istek → OpenAI isteği ─────────────────────────────────────────
-
-function convertRequest(anthropicBody) {
-  const systemText = convertSystemToOpenAI(anthropicBody.system);
-  const messages = convertAnthropicMessages(anthropicBody.messages);
-  const tools = convertToolsToOpenAI(anthropicBody.tools);
-
-  // Claude Code thinking modu → sistem prompt'u buna göre ayarla
-  const thinkingEnabled = anthropicBody.thinking?.type === "enabled";
-  const thinkingBudget = anthropicBody.thinking?.budget_tokens || 4000;
-
-  let finalSystemText;
-  if (thinkingEnabled) {
-    // Thinking ZORUNLU mod — Claude Code reasoning bekliyor
-    finalSystemText =
-      "THINKING MODE IS ACTIVE. You MUST enclose ALL your reasoning inside <think>...</think> tags.\n" +
-      `Spend up to ${Math.round(thinkingBudget / 1000)}k tokens on thinking before answering.\n` +
-      "Format: <think>\nyour detailed step-by-step reasoning here\n</think>\n\n" +
-      "After </think>, provide ONLY the final answer — no analysis, no explanation, no commentary.\n" +
-      "CRITICAL: If you skip the <think> tags, the system will FAIL.\n" +
-      "When you need to use tools, after </think> output ONLY:\n" +
-      '```json\n{"tool_calls":[{"name":"TOOL_NAME","arguments":{"param":"value"}}]}\n```\n' +
-      "Never use <tool_call> XML — it will break the system.\n\n";
-  } else {
-    finalSystemText = DEFAULT_SYSTEM_INJECT;
-  }
-
-  if (systemText) {
-    finalSystemText += systemText;
-  }
-
-  messages.unshift({ role: "system", content: finalSystemText });
-
-  // Birden fazla system mesajı varsa birleştir (vLLM requires single system message at position 0)
-  const systemMessages = messages.filter((m) => m.role === "system");
-  if (systemMessages.length > 1) {
-    const combinedContent = systemMessages.map((m) => m.content).join("\n\n");
-    // System olmayan mesajları tut, başa birleştirilmiş system mesajını koy
-    const nonSystem = messages.filter((m) => m.role !== "system");
-    messages.length = 0;
-    messages.push({ role: "system", content: combinedContent });
-    messages.push(...nonSystem);
-  }
-
-  // Debug: mesaj rollerini logla
-  log("debug", "→ Message roles:", messages.map((m, i) => `${i}:${m.role}`));
-
-  const openaiReq = {
-    model: anthropicBody.model || UPSTREAM_MODEL,
-    messages: messages,
-    max_tokens: anthropicBody.max_tokens,
-    temperature: anthropicBody.temperature,
-    top_p: anthropicBody.top_p,
-    stream: anthropicBody.stream || false,
-  };
-
-  if (tools && tools.length > 0) {
-    openaiReq.tools = tools;
-    if (anthropicBody.tool_choice) {
-      const tc = anthropicBody.tool_choice;
-      if (tc.type === "auto") {
-        openaiReq.tool_choice = "auto";
-      } else if (tc.type === "any") {
-        openaiReq.tool_choice = "required";
-      } else if (tc.type === "tool" && tc.name) {
-        openaiReq.tool_choice = { type: "function", function: { name: tc.name } };
-      }
-    }
-  }
-
-  if (anthropicBody.stop_sequences && anthropicBody.stop_sequences.length > 0) {
-    openaiReq.stop = anthropicBody.stop_sequences;
-  }
-
-  // stream_options sadece streaming=true iken geçerli
-  if (openaiReq.stream) {
-    openaiReq.stream_options = { include_usage: true };
-  } else {
-    delete openaiReq.stream_options;
-  }
-
-  return openaiReq;
-}
-
-// ─── Ana proxy handler ───────────────────────────────────────────────────────
-
-function buildUpstreamUrl(path, model) {
-  const base = getUpstreamForModel(model || UPSTREAM_MODEL).replace(/\/+$/, "");
-  return `${base}${path}`;
-}
-
-async function handleMessages(req, res, body) {
-  const anthropicReq = body;
-
-  if (anthropicReq.stream) {
-    await handleStreamingRequest(req, res, anthropicReq);
-  } else {
-    await handleNonStreamingRequest(req, res, anthropicReq);
-  }
-}
-
-async function handleNonStreamingRequest(_req, res, anthropicReq) {
-  const openaiReq = convertRequest(anthropicReq);
-  openaiReq.stream = false;
-
-  log("debug", "→ OpenAI non-streaming request", {
-    model: openaiReq.model,
-    msgCount: openaiReq.messages.length,
-    hasTools: !!openaiReq.tools,
-  });
-
-  try {
-    const upstreamUrl = buildUpstreamUrl("/chat/completions", anthropicReq.model);
-    const upstreamResp = await fetch(upstreamUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(UPSTREAM_API_KEY
-          ? { Authorization: `Bearer ${UPSTREAM_API_KEY}` }
-          : {}),
-      },
-      body: JSON.stringify(openaiReq),
-    });
-
-    if (!upstreamResp.ok) {
-      const errText = await upstreamResp.text();
-      log("error", `Upstream error ${upstreamResp.status}`, errText);
-      res.writeHead(upstreamResp.status, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          type: "error",
-          error: {
-            type: "api_error",
-            message: `Upstream returned ${upstreamResp.status}: ${errText.slice(0, 500)}`,
-          },
-        })
-      );
-      return;
-    }
-
-    const openaiResp = await upstreamResp.json();
-    const anthropicResp = convertOpenAIResponse(openaiResp, anthropicReq.model);
-
-    log("debug", "← Anthropic non-streaming response", {
-      blocks: anthropicResp.content.length,
-      blockTypes: anthropicResp.content.map((b) => b.type),
-      stopReason: anthropicResp.stop_reason,
-    });
-
+    log("debug", "← cevap", { types: blocks.map((b) => b.type), stopReason, usage });
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(anthropicResp));
+    res.end(JSON.stringify(out));
   } catch (e) {
-    log("error", "Non-streaming request failed", e.message);
-    res.writeHead(500, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
-        type: "error",
-        error: { type: "api_error", message: e.message },
-      })
-    );
+    if (signal.aborted) return;
+    sendJsonError(res, e.status || 500, e.anthropicType || "api_error", e.message);
   }
 }
 
-async function handleStreamingRequest(_req, res, anthropicReq) {
-  // Upstream model behaves differently in streaming mode (may omit tool calls)).
-  // Bu yüzden upstream'e HER ZAMAN non-streaming istek atıp,
-  // cevabı Claude Code için streaming SSE'ye çeviriyoruz.
-  const openaiReq = convertRequest(anthropicReq);
-  openaiReq.stream = false;
-  delete openaiReq.stream_options; // non-streaming'de geçersiz
+/**
+ * Akışlı istek: upstream'e akışsız istek atılır (bazı sunucular akışta araç
+ * çağrısını düşürüyor), cevap SSE olaylarına çevrilir. Bekleme sırasında
+ * message_start ve ping gönderilerek bağlantı canlı tutulur.
+ */
+async function handleStreaming(res, body) {
+  const signal = clientAbortSignal(res);
+  const emit = (event, data) => {
+    try {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    } catch {}
+  };
 
-  log("debug", "→ OpenAI (non-streaming → SSE synthesize)", {
-    model: openaiReq.model,
-    msgCount: openaiReq.messages.length,
-    hasTools: !!openaiReq.tools,
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
   });
-
-  const upstreamUrl = buildUpstreamUrl("/chat/completions", anthropicReq.model);
+  const msgId = genId("msg");
+  emit("message_start", {
+    type: "message_start",
+    message: {
+      id: msgId,
+      type: "message",
+      role: "assistant",
+      model: body.model,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: 0, output_tokens: 0 },
+    },
+  });
+  const ping = setInterval(() => emit("ping", { type: "ping" }), PING_INTERVAL_MS);
 
   try {
-    const upstreamResp = await fetch(upstreamUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(UPSTREAM_API_KEY
-          ? { Authorization: `Bearer ${UPSTREAM_API_KEY}` }
-          : {}),
-      },
-      body: JSON.stringify(openaiReq),
+    const { json, openaiReq } = await callUpstream(body, signal);
+    clearInterval(ping);
+    const { blocks, stopReason, usage } = buildContentBlocks(json, toolSchemaMap(body, openaiReq));
+    log("debug", "← SSE", { types: blocks.map((b) => b.type), stopReason, usage });
+
+    blocks.forEach((b, index) => {
+      if (b.type === "thinking") {
+        emit("content_block_start", { type: "content_block_start", index, content_block: { type: "thinking", thinking: "", signature: "" } });
+        for (let i = 0; i < b.thinking.length; i += 2000) {
+          emit("content_block_delta", { type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: b.thinking.slice(i, i + 2000) } });
+        }
+        emit("content_block_delta", { type: "content_block_delta", index, delta: { type: "signature_delta", signature: "" } });
+      } else if (b.type === "text") {
+        emit("content_block_start", { type: "content_block_start", index, content_block: { type: "text", text: "" } });
+        if (b.text) emit("content_block_delta", { type: "content_block_delta", index, delta: { type: "text_delta", text: b.text } });
+      } else if (b.type === "tool_use") {
+        emit("content_block_start", { type: "content_block_start", index, content_block: { type: "tool_use", id: b.id, name: b.name, input: {} } });
+        emit("content_block_delta", { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(b.input || {}) } });
+      }
+      emit("content_block_stop", { type: "content_block_stop", index });
     });
 
-    if (!upstreamResp.ok) {
-      const errText = await upstreamResp.text();
-      log("error", `Upstream error ${upstreamResp.status}`, errText);
-      res.writeHead(upstreamResp.status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({
-        type: "error",
-        error: { type: "api_error", message: `Upstream returned ${upstreamResp.status}: ${errText.slice(0, 500)}` },
-      }));
-      return;
-    }
-
-    const openaiResp = await upstreamResp.json();
-    const choice = openaiResp.choices?.[0];
-    const rawText = choice?.message?.content || "";
-
-    log("debug", `← Non-streaming response (${rawText.length} chars), synthesizing SSE`);
-
-    // Non-streaming cevabı StreamingConverter'a besle
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
+    emit("message_delta", {
+      type: "message_delta",
+      delta: { stop_reason: stopReason, stop_sequence: null },
+      usage: { input_tokens: usage.input_tokens, output_tokens: usage.output_tokens },
     });
-
-    const msgId = genId("msg");
-    const converter = new StreamingConverter(msgId, anthropicReq.model, res);
-
-    // Mock delta chunk'ları oluştur (non-streaming cevabı simüle et)
-    if (rawText) {
-      const fakeUsage = openaiResp.usage || {};
-      converter.inputTokens = fakeUsage.prompt_tokens || 0;
-      converter.outputTokens = fakeUsage.completion_tokens || 0;
-      converter.finishReason = choice.finish_reason || "stop";
-
-      // Text'i kelime kelime simüle edilmiş delta'lara böl
-      converter.textBuffer = rawText;
-    }
-
-    converter.finalize();
+    emit("message_stop", { type: "message_stop" });
     res.end();
-
-    log("debug", `← SSE synthesis done (${converter.textBuffer.length} chars)`);
   } catch (e) {
-    log("error", "Streaming synthesis failed", e.message);
-    if (!res.headersSent) {
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({
-        type: "error",
-        error: { type: "api_error", message: e.message },
-      }));
-    }
+    clearInterval(ping);
+    if (signal.aborted) return;
+    log("error", "Akış hatası", e.message);
+    emit("error", { type: "error", error: { type: e.anthropicType || "api_error", message: e.message } });
+    res.end();
   }
 }
 
-async function handleCountTokens(_req, res, body) {
-  let totalChars = 0;
-
-  if (body.system) {
-    const sysText = convertSystemToOpenAI(body.system);
-    totalChars += sysText ? sysText.length : 0;
-  }
-
-  totalChars += DEFAULT_SYSTEM_INJECT.length;
-
-  if (body.messages) {
-    for (const msg of body.messages) {
-      if (typeof msg.content === "string") {
-        totalChars += msg.content.length;
-      } else if (Array.isArray(msg.content)) {
-        for (const block of msg.content) {
-          if (block.type === "text") totalChars += (block.text || "").length;
-          else if (block.type === "tool_use") totalChars += JSON.stringify(block.input || {}).length;
-          else if (block.type === "tool_result") {
-            const c = typeof block.content === "string" ? block.content : JSON.stringify(block.content || "");
-            totalChars += c.length;
-          }
-        }
-      }
-    }
-  }
-
-  if (body.tools) {
-    totalChars += JSON.stringify(body.tools).length;
-  }
-
-  const estimatedTokens = Math.ceil(totalChars / 4);
-
-  log("debug", `count_tokens: ~${estimatedTokens} tokens (${totalChars} chars)`);
-
+function handleCountTokens(res, body) {
+  const s =
+    (convertSystemToOpenAI(body.system) || "") +
+    JSON.stringify(body.messages || []) +
+    (body.tools ? JSON.stringify(body.tools) : "");
+  const est = Math.ceil(s.length / 3.5);
   res.writeHead(200, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ input_tokens: estimatedTokens }));
+  res.end(JSON.stringify({ input_tokens: est }));
 }
 
 // ─── HTTP Sunucu ─────────────────────────────────────────────────────────────
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://localhost:${PORT}`);
-  const path = url.pathname;
-
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "*");
-
-  if (req.method === "OPTIONS") {
-    res.writeHead(204);
-    res.end();
-    return;
-  }
+  const path = new URL(req.url, `http://localhost:${PORT}`).pathname.replace(/\/+$/, "") || "/";
 
   if (req.method === "GET" && (path === "/" || path === "/health")) {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ status: "ok", upstream: BASE, model: UPSTREAM_MODEL }));
+    res.end(
+      JSON.stringify({
+        status: "ok",
+        version: VERSION,
+        upstream: UPSTREAM_BASE,
+        model: UPSTREAM_MODEL,
+        thinking: THINKING_MODE,
+        noTools: [...NO_TOOLS_PATTERNS, ...learnedNoTools],
+        contexts: Object.fromEntries(learnedContext),
+      })
+    );
     return;
   }
 
-  if (req.method !== "POST") {
-    res.writeHead(405, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Method not allowed" }));
+  if (req.method === "GET" && path === "/v1/models") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: UPSTREAM_MODEL, type: "model", display_name: UPSTREAM_MODEL, created_at: "2024-01-01T00:00:00Z" }], has_more: false }));
     return;
   }
 
-  let body = "";
+  if (req.method !== "POST") return sendJsonError(res, 405, "invalid_request_error", "Method not allowed");
+
+  let raw = "";
   try {
-    body = await new Promise((resolve, reject) => {
-      let data = "";
-      req.on("data", (chunk) => (data += chunk));
-      req.on("end", () => resolve(data));
+    raw = await new Promise((resolve, reject) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
       req.on("error", reject);
     });
-  } catch (e) {
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Failed to read body" }));
-    return;
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(body);
   } catch {
-    res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Invalid JSON" }));
-    return;
+    return sendJsonError(res, 400, "invalid_request_error", "Failed to read body");
   }
 
-  log("debug", `${req.method} ${path}`);
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return sendJsonError(res, 400, "invalid_request_error", "Invalid JSON");
+  }
 
   try {
-    if (path === "/v1/messages" || path === "/v1/messages/") {
-      await handleMessages(req, res, parsed);
+    if (path === "/v1/messages") {
+      if (body.stream) await handleStreaming(res, body);
+      else await handleNonStreaming(res, body);
     } else if (path === "/v1/messages/count_tokens") {
-      await handleCountTokens(req, res, parsed);
-    } else if (path === "/v1/models" || path === "/v1/models/") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          data: [
-            {
-              id: UPSTREAM_MODEL,
-              object: "model",
-              created: 1700000000,
-              owned_by: "upstream",
-            },
-          ],
-        })
-      );
+      handleCountTokens(res, body);
     } else {
-      log("debug", `Unknown endpoint: ${path}`);
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: `Unsupported endpoint: ${path}` }));
+      log("debug", `Bilinmeyen uç: ${path}`);
+      sendJsonError(res, 404, "not_found_error", `Unsupported endpoint: ${path}`);
     }
   } catch (e) {
-    log("error", `Handler error for ${path}`, e.message);
-    if (!res.headersSent) {
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          type: "error",
-          error: { type: "api_error", message: e.message },
-        })
-      );
-    }
+    log("error", `İşleyici hatası ${path}`, e.message);
+    sendJsonError(res, 500, "api_error", e.message);
   }
 });
 
-// ─── Başlat ──────────────────────────────────────────────────────────────────
+server.requestTimeout = 0; // uzun üretimlerde Node'un 5 dk sınırı kesmesin
+server.headersTimeout = 60000;
 
-server.listen(PORT, "127.0.0.1", () => {
-  const logFile = process.env.PROXY_LOG_FILE || "";
-  if (logFile) {
+if (require.main === module) {
+  server.listen(PORT, "127.0.0.1", () => {
     const fs = require("node:fs");
-    fs.writeFileSync(logFile, `${Date.now()}\n${process.pid}\n`);
+    if (process.env.PROXY_PID_FILE) fs.writeFileSync(process.env.PROXY_PID_FILE, String(process.pid));
+    log("info", `Proxy v${VERSION} http://127.0.0.1:${PORT} → ${UPSTREAM_BASE} (thinking=${THINKING_MODE}, tool_prompt=${TOOL_PROMPT_MODE})`);
+  });
+
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.on(sig, () => {
+      log("info", `${sig}, kapanıyor`);
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 2000).unref();
+    });
   }
-
-  const pidFile = process.env.PROXY_PID_FILE;
-  if (pidFile) {
-    const fs = require("node:fs");
-    fs.writeFileSync(pidFile, String(process.pid));
-  }
-
-  log("info", `Proxy listening on http://127.0.0.1:${PORT}`);
-  log("info", `Upstream: ${BASE}`);
-  log("info", `Model: ${UPSTREAM_MODEL}`);
-});
-
-process.on("SIGTERM", () => {
-  log("info", "SIGTERM received, shutting down");
-  server.close(() => process.exit(0));
-});
-process.on("SIGINT", () => {
-  log("info", "SIGINT received, shutting down");
-  server.close(() => process.exit(0));
-});
+} else {
+  module.exports = { cleanResponse, coerceParam, parseContextError, convertAnthropicMessages, convertRequest, buildContentBlocks };
+}
