@@ -30,7 +30,7 @@ PROXY_PID_FILE="$HOME/.claude/proxy/proxy.pid"
 start_proxy_if_needed() {
     local health
     health=$(curl -s -m 2 "${PROXY_URL}/health" 2>/dev/null || true)
-    if [[ "$health" == *"\"version\":\"2\""* && "$health" == *"\"upstream\":\"${LLM_BASE_URL%/}\""* ]]; then
+    if [[ "$health" == *"\"version\":\"3\""* && "$health" == *"\"upstream\":\"${LLM_BASE_URL%/}\""* ]]; then
         return 0
     fi
     # Our own proxy with another upstream or an old version → restart it
