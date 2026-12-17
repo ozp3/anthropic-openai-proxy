@@ -16,12 +16,19 @@ A local proxy that performs bidirectional protocol translation between the **Ant
 - **Bidirectional format conversion** — Anthropic Messages API ↔ OpenAI Chat Completions API
 - **Thinking (reasoning) support** — Converts `<think>` blocks into Anthropic native `type: "thinking"` content blocks
 - **Tool calling** — Parses both native OpenAI tool calls and XML/JSON tool calls embedded in text
-- **Streaming** — SSE event synthesis from non-streaming upstream responses, identical format to DeepSeek
+- **Live streaming (v3)** — thinking and text reach Claude Code token by token; only the `<tool_call>` region is buffered and parsed at the end
 - **Multi-model** — Use different models simultaneously via separate wrapper commands
 - **SSL repair** — Complements missing intermediate CA certificates via `NODE_EXTRA_CA_CERTS`
 - **Self-healing upstream calls (v2)** — learns models without tool support and retries without tools, learns each model's context window and shrinks `max_tokens`, retries 429/5xx/network errors with backoff
 - **Claude Code compaction (v2)** — an input that exceeds the window is returned as `prompt is too long: N tokens > M maximum`, the message Claude Code compacts on
 - **Keep-alive streaming (v2)** — `message_start` is sent immediately and `ping` every 10 s while the upstream is working
+
+## What's new in v3
+
+- **Upstream is always streamed.** In v1/v2 the proxy waited for the whole non-streaming answer. The server sends headers only when generation ends, and Node's built-in `fetch` drops a response whose headers take more than 300 s (`fetch failed`). Every long thinking turn was cut at exactly 5 minutes and then retried from scratch, so Claude Code sat on "Ruminating…" forever. Headers now arrive at once.
+- **Thinking is visible live** as `thinking_delta` events (first delta ~0.1 s after prefill). Text streams as `text_delta`; from `<tool_call>` on, output is buffered and parsed when the stream ends. Tags split across chunks are handled.
+- **Non-thinking models are learned.** For an unknown model the first answer is held until `</think>` appears; if it never does, the output is text and the model is remembered (`PROXY_NO_THINK_MODELS` seeds this).
+- Non-streaming Claude Code requests also read the upstream as a stream and are aggregated, so the 300 s limit applies nowhere.
 
 ## What's new in v2
 
@@ -195,6 +202,7 @@ message_start
 | `MODEL_UPSTREAM_MAP` | — | `substring=url,substring=url` per-model upstream |
 | `PROXY_THINKING` | `auto` | `auto` follows Claude Code's `thinking` field, `on` / `off` force it |
 | `PROXY_NO_TOOLS_MODELS` | — | `substring,substring` models that get no `tools` (also learned at runtime) |
+| `PROXY_NO_THINK_MODELS` | — | `substring,substring` models that never write `</think>` (also learned at runtime) |
 | `PROXY_TOOL_PROMPT` | `native` | `json` restores the v1 JSON tool-call prompt |
 | `PROXY_UPSTREAM_TIMEOUT_MS` | `900000` | Upstream request timeout |
 | `PROXY_RETRIES` | `2` | Retries for 429 / 5xx / network errors |
@@ -264,12 +272,19 @@ Claude Code'un kullandığı **Anthropic Messages API** ile OpenAI-uyumlu LLM ba
 - **Çift yönlü format dönüşümü** — Anthropic Messages API ↔ OpenAI Chat Completions API
 - **Thinking (reasoning) desteği** — `<think>` bloklarını Anthropic native `type: "thinking"` content block'larına dönüştürür
 - **Tool calling** — Hem native OpenAI tool call'ları hem de text içine gömülü XML/JSON tool call'ları parse eder
-- **Streaming** — Non-streaming upstream cevabından SSE event sentezi, DeepSeek ile birebir aynı format
+- **Canlı akış (v3)** — düşünme ve metin Claude Code'a token token gider; yalnız `<tool_call>` bölgesi tamponlanıp sonda ayrıştırılır
 - **Çoklu model** — Farklı modelleri farklı wrapper komutlarla aynı anda kullanabilme
 - **SSL tamiri** — Eksik intermediate CA sertifikalarını `NODE_EXTRA_CA_CERTS` ile tamamlama
 - **Kendini onaran upstream çağrısı (v2)** — araç desteği olmayan modeli öğrenip araçsız yeniden dener, her modelin bağlam penceresini öğrenip `max_tokens`'ı kısar, 429/5xx/ağ hatalarında bekleyerek yeniden dener
 - **Claude Code sıkıştırması (v2)** — pencereyi aşan girdi `prompt is too long: N tokens > M maximum` olarak döner; Claude Code bu mesajla sıkıştırma yapar
 - **Canlı tutulan akış (v2)** — `message_start` hemen gider, upstream çalışırken 10 sn'de bir `ping` atılır
+
+## v3'te neler değişti
+
+- **Upstream her zaman akışlı.** v1/v2'de proxy akışsız cevabın tamamını bekliyordu. Sunucu başlıkları üretim bitince gönderiyor, Node'un yerleşik `fetch`'i ise 300 sn'den geç gelen başlıkta isteği düşürüyor (`fetch failed`). Her uzun düşünme tam 5. dakikada kesilip baştan deneniyor, Claude Code "Ruminating…"de sonsuza kadar kalıyordu. Başlıklar artık hemen geliyor.
+- **Düşünme canlı görünür**: `thinking_delta` olayları (prefill'den ~0,1 sn sonra ilk parça). Metin `text_delta` olarak akar; `<tool_call>`'dan itibaren çıktı tamponlanır, akış bitince ayrıştırılır. Parçalara bölünen etiketler doğru işlenir.
+- **Düşünmeyen modeller öğrenilir.** Bilinmeyen modelde ilk cevap `</think>` görülene kadar tutulur; hiç görülmezse çıktı metindir ve model hatırlanır (`PROXY_NO_THINK_MODELS` ile baştan verilebilir).
+- Claude Code'un akışsız istekleri de upstream'i akışla okuyup birleştirir; 300 sn sınırı hiçbir yolda kalmaz.
 
 ## v2'de neler değişti
 
@@ -443,6 +458,7 @@ message_start
 | `MODEL_UPSTREAM_MAP` | — | `alt_dize=url,alt_dize=url` modele göre upstream |
 | `PROXY_THINKING` | `auto` | `auto` Claude Code'un `thinking` alanını izler, `on` / `off` zorlar |
 | `PROXY_NO_TOOLS_MODELS` | — | `alt_dize,alt_dize` `tools` gönderilmeyecek modeller (çalışırken de öğrenilir) |
+| `PROXY_NO_THINK_MODELS` | — | `alt_dize,alt_dize` hiç `</think>` yazmayan modeller (çalışırken de öğrenilir) |
 | `PROXY_TOOL_PROMPT` | `native` | `json` v1'in JSON araç prompt'unu geri getirir |
 | `PROXY_UPSTREAM_TIMEOUT_MS` | `900000` | Upstream istek zaman aşımı |
 | `PROXY_RETRIES` | `2` | 429 / 5xx / ağ hatasında yeniden deneme sayısı |
